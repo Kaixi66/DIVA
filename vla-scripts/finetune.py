@@ -100,29 +100,29 @@ class FinetuneConfig:
     use_film: bool = False                           # If True, uses FiLM to infuse language inputs into visual features
     num_images_in_input: int = 1                     # Number of images in the VLA input (default: 1)
     use_proprio: bool = False                        # If True, includes robot proprioceptive state in input
-    use_text_token_gate: bool = False                # If True, gate projected visual tokens using pooled text features
-    text_token_gate_use_text_summary: bool = True    # If False, gate uses only visual tokens; no text summary is pooled
-    text_token_gate_use_vision_tokens: bool = True   # If True, concatenate visual tokens with text summary before gating
-    text_token_gate_hidden_dim: int = 512            # Hidden dim of the text-conditioned token gate MLP
-    text_token_gate_text_pooling_mode: str = "mean"  # Text pooling mode: mean, mlp, cross_attention, or contrastive_alignment_score
-    text_token_gate_text_pool_hidden_dim: int = 128           # Hidden dim of the learned text-pooling scorer MLP
-    text_token_gate_cross_attention_dim: int = 256   # Internal Q/K/V dim for cross-attention text pooling
-    text_token_gate_cross_attention_heads: int = 1   # Number of heads for cross-attention text pooling
-    text_token_gate_mlp_depth: int = 1               # Number of hidden layers in the final token-gate MLP
-    contrastive_visual_tau: float = 0.1              # Visual-token softmax temperature for contrastive alignment pooling
-    contrastive_text_tau: float = 1.0                # Text-token softmax temperature for contrastive alignment pooling
-    gazing_mode: str = "mlp"                         # Gate module: mlp or self_attention
-    self_attn_dim: int = 512                         # Hidden dim for self-attention gazing
+    use_diva: bool = False                # If True, gate projected visual tokens using pooled text features
+    diva_use_text_summary: bool = True    # If False, gate uses only visual tokens; no text summary is pooled
+    diva_use_vision_tokens: bool = True   # If True, concatenate visual tokens with text summary before gating
+    diva_hidden_dim: int = 512            # Hidden dim of the text-conditioned token gate MLP
+    text_pooling: str = "mean"  # Text pooling mode: mean, mlp, cross_attention, or grounded
+    diva_text_pool_hidden_dim: int = 128           # Hidden dim of the learned text-pooling scorer MLP
+    diva_cross_attention_dim: int = 256   # Internal Q/K/V dim for cross-attention text pooling
+    diva_cross_attention_heads: int = 1   # Number of heads for cross-attention text pooling
+    diva_mlp_depth: int = 1               # Number of hidden layers in the final token-gate MLP
+    visual_temperature: float = 0.1              # Visual-token softmax temperature for contrastive alignment pooling
+    text_temperature: float = 1.0                # Text-token softmax temperature for contrastive alignment pooling
+    relevance_estimator: str = "mlp"                         # Relevance estimator: mlp or self_attention
+    self_attn_dim: int = 512                         # Hidden dim for self-attention anchoring
     self_attn_heads: int = 8                         # Number of heads for self-attention gazing
     self_attn_layers: int = 1                        # Number of self-attention gazing blocks
-    layer_gate_mode: str = "none"                    # Layer gate mode: none or threshold
-    layer_gate_threshold: float = 0.15               # Only tokens below this gate are suppressed in each LLM block
-    layer_gate_strength: float = 0.5                 # Suppression strength for layer gate; 1.0 means multiply by gate
-    text_token_gate_budget: float = 0.5              # Target mean gate activation for the budget penalty
-    text_token_gate_budget_loss_weight: float = 0.01 # Weight on the token-gate budget loss
-    text_token_gate_linear_mean_penalty_weight: float = 0.0   # Weight on the linear mean gate penalty
-    text_token_gate_pool_instruction_only: bool = False       # If True, pool only instruction tokens for text gate
-    text_token_gate_filter_stopwords: bool = False            # If True, remove common function words from text pooling
+    latent_attenuation: str = "none"                    # Latent attenuation mode: none or threshold
+    latent_threshold: float = 0.15               # Only tokens below this gate are suppressed in each LLM block
+    latent_strength: float = 0.5                 # Suppression strength for layer gate; 1.0 means multiply by gate
+    relevance_budget: float = 0.5              # Target mean gate activation for the budget penalty
+    budget_loss_weight: float = 0.01 # Weight on the token-gate budget loss
+    diva_linear_mean_penalty_weight: float = 0.0   # Weight on the linear mean gate penalty
+    instruction_only: bool = False       # If True, pool only instruction tokens for text gate
+    filter_stopwords: bool = False            # If True, remove common function words from text pooling
 
     # Training configuration
     batch_size: int = 8                              # Batch size per device (total batch size = batch_size * num GPUs)
@@ -375,7 +375,7 @@ def run_forward_pass(
     use_proprio,
     use_film,
     num_patches,
-    use_text_token_gate_pool_instruction_only=False,
+    pool_instruction_only=False,
     compute_diffusion_l1=False,
     num_diffusion_steps_train=None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
@@ -410,7 +410,7 @@ def run_forward_pass(
     ground_truth_actions = batch["actions"].to(device_id).to(torch.bfloat16)
     text_token_pool_mask = (
         batch["text_token_pool_mask"].to(device_id)
-        if use_text_token_gate_pool_instruction_only and "text_token_pool_mask" in batch
+        if pool_instruction_only and "text_token_pool_mask" in batch
         else None
     )
 
@@ -495,7 +495,8 @@ def run_forward_pass(
             # Predict action
             predicted_actions = action_head.module.predict_action(actions_hidden_states)
             # Get full L1 loss
-            loss = torch.nn.L1Loss()(ground_truth_actions, predicted_actions)
+            # Eq. (11): average over batch, chunk length H and action dimension D_a.
+            loss = torch.nn.L1Loss(reduction="mean")(ground_truth_actions, predicted_actions)
 
         if use_diffusion:
             # Predict noise
@@ -890,7 +891,7 @@ def run_validation(
                 use_proprio=cfg.use_proprio,
                 use_film=cfg.use_film,
                 num_patches=num_patches,
-                use_text_token_gate_pool_instruction_only=cfg.text_token_gate_pool_instruction_only,
+                pool_instruction_only=cfg.instruction_only,
                 compute_diffusion_l1=True,
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
             )
@@ -1017,29 +1018,32 @@ def finetune(cfg: FinetuneConfig) -> None:
         trust_remote_code=True,
     ).to(device_id)
 
-    vla.config.use_text_token_gate = cfg.use_text_token_gate
-    vla.config.text_token_gate_use_text_summary = cfg.text_token_gate_use_text_summary
-    vla.config.text_token_gate_use_vision_tokens = cfg.text_token_gate_use_vision_tokens
-    vla.config.text_token_gate_hidden_dim = cfg.text_token_gate_hidden_dim
-    vla.config.text_token_gate_text_pooling_mode = cfg.text_token_gate_text_pooling_mode
-    vla.config.text_token_gate_cross_attention_dim = cfg.text_token_gate_cross_attention_dim
-    vla.config.text_token_gate_cross_attention_heads = cfg.text_token_gate_cross_attention_heads
-    vla.config.text_token_gate_mlp_depth = cfg.text_token_gate_mlp_depth
-    vla.config.contrastive_visual_tau = cfg.contrastive_visual_tau
-    vla.config.contrastive_text_tau = cfg.contrastive_text_tau
-    vla.config.gazing_mode = cfg.gazing_mode
+    vla.config.use_text_token_gate = cfg.use_diva
+    vla.config.text_token_gate_use_text_summary = cfg.diva_use_text_summary
+    vla.config.text_token_gate_use_vision_tokens = cfg.diva_use_vision_tokens
+    vla.config.text_token_gate_hidden_dim = cfg.diva_hidden_dim
+    # Map the paper terminology to the serialized OFT checkpoint schema.
+    vla.config.text_token_gate_text_pooling_mode = (
+        "contrastive_alignment_score" if cfg.text_pooling == "grounded" else cfg.text_pooling
+    )
+    vla.config.text_token_gate_cross_attention_dim = cfg.diva_cross_attention_dim
+    vla.config.text_token_gate_cross_attention_heads = cfg.diva_cross_attention_heads
+    vla.config.text_token_gate_mlp_depth = cfg.diva_mlp_depth
+    vla.config.contrastive_visual_tau = cfg.visual_temperature
+    vla.config.contrastive_text_tau = cfg.text_temperature
+    vla.config.gazing_mode = cfg.relevance_estimator
     vla.config.self_attn_dim = cfg.self_attn_dim
     vla.config.self_attn_heads = cfg.self_attn_heads
     vla.config.self_attn_layers = cfg.self_attn_layers
-    vla.config.layer_gate_mode = cfg.layer_gate_mode
-    vla.config.layer_gate_threshold = cfg.layer_gate_threshold
-    vla.config.layer_gate_strength = cfg.layer_gate_strength
-    vla.config.text_token_gate_text_pool_hidden_dim = cfg.text_token_gate_text_pool_hidden_dim
-    vla.config.text_token_gate_budget = cfg.text_token_gate_budget
-    vla.config.text_token_gate_budget_loss_weight = cfg.text_token_gate_budget_loss_weight
-    vla.config.text_token_gate_linear_mean_penalty_weight = cfg.text_token_gate_linear_mean_penalty_weight
-    vla.config.text_token_gate_pool_instruction_only = cfg.text_token_gate_pool_instruction_only
-    vla.config.text_token_gate_filter_stopwords = cfg.text_token_gate_filter_stopwords
+    vla.config.layer_gate_mode = cfg.latent_attenuation
+    vla.config.layer_gate_threshold = cfg.latent_threshold
+    vla.config.layer_gate_strength = cfg.latent_strength
+    vla.config.text_token_gate_text_pool_hidden_dim = cfg.diva_text_pool_hidden_dim
+    vla.config.text_token_gate_budget = cfg.relevance_budget
+    vla.config.text_token_gate_budget_loss_weight = cfg.budget_loss_weight
+    vla.config.text_token_gate_linear_mean_penalty_weight = cfg.diva_linear_mean_penalty_weight
+    vla.config.text_token_gate_pool_instruction_only = cfg.instruction_only
+    vla.config.text_token_gate_filter_stopwords = cfg.filter_stopwords
     vla._configure_text_token_gate_from_config()
 
     # Set number of images in VLA input
@@ -1053,7 +1057,7 @@ def finetune(cfg: FinetuneConfig) -> None:
             lora_dropout=cfg.lora_dropout,
             target_modules=LORA_TARGET_MODULES,
             init_lora_weights="gaussian",
-            modules_to_save=["text_token_gate"] if cfg.use_text_token_gate else None,
+            modules_to_save=["text_token_gate"] if cfg.use_diva else None,
         )
         vla = get_peft_model(vla, lora_config)
         vla.print_trainable_parameters()
@@ -1171,7 +1175,7 @@ def finetune(cfg: FinetuneConfig) -> None:
         prompt_builder_fn=PurePromptBuilder,
         use_wrist_image=use_wrist_image,
         use_proprio=cfg.use_proprio,
-        text_token_gate_filter_stopwords=cfg.text_token_gate_filter_stopwords,
+        text_token_gate_filter_stopwords=cfg.filter_stopwords,
     )
     train_dataset = RLDSDataset(
         cfg.data_root_dir,
@@ -1249,7 +1253,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                 use_proprio=cfg.use_proprio,
                 use_film=cfg.use_film,
                 num_patches=NUM_PATCHES,
-                use_text_token_gate_pool_instruction_only=cfg.text_token_gate_pool_instruction_only,
+                pool_instruction_only=cfg.instruction_only,
                 compute_diffusion_l1=compute_diffusion_l1,
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
             )

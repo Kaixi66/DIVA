@@ -497,6 +497,8 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             if gate_hidden_dim is None and getattr(gate_module, "gate", None) is not None:
                 gate_hidden_dim = gate_module.gate[0].out_features
             gate_text_pooling_mode = getattr(gate_module, "text_pooling_mode", None)
+            if gate_text_pooling_mode == "grounded":
+                gate_text_pooling_mode = "contrastive_alignment_score"
             gate_text_pool_hidden_dim = getattr(gate_module, "text_pool_hidden_dim", None)
             gate_cross_attention_dim = getattr(gate_module, "cross_attention_dim", None)
             gate_cross_attention_heads = getattr(gate_module, "cross_attention_heads", 1)
@@ -622,7 +624,7 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         # Project patch embeddings into language embedding space
         return self.projector(patch_features)
 
-    def _apply_text_token_gate(
+    def _apply_diva(
         self,
         projected_patch_embeddings,
         language_embeddings,
@@ -630,25 +632,25 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         language_text_pool_mask=None,
     ):
         patches_per_image = self.vision_backbone.get_num_patches()
-        gated_tokens, token_gate, text_pool_weights = self.text_token_gate(
+        attenuated_patches, anchors, text_pool_weights = self.text_token_gate(
             projected_patch_embeddings,
             language_embeddings,
             language_attention_mask,
             language_text_pool_mask,
             patches_per_image=patches_per_image,
         )
-        gate_mean_per_sample = token_gate.mean(dim=1).squeeze(-1)  # [B], global mean for logging
-        if patches_per_image > 0 and token_gate.shape[1] % patches_per_image == 0:
-            num_images = token_gate.shape[1] // patches_per_image
-            gate_mean_per_image = token_gate.reshape(
-                token_gate.shape[0], num_images, patches_per_image, token_gate.shape[-1]
+        gate_mean_per_sample = anchors.mean(dim=1).squeeze(-1)  # [B], global mean for logging
+        if patches_per_image > 0 and anchors.shape[1] % patches_per_image == 0:
+            num_images = anchors.shape[1] // patches_per_image
+            gate_mean_per_image = anchors.reshape(
+                anchors.shape[0], num_images, patches_per_image, anchors.shape[-1]
             ).mean(dim=2).squeeze(-1)  # [B, num_images]
-            budget_loss = diva_budget_loss(token_gate, patches_per_image, self.text_token_gate_budget)
+            budget_loss = diva_budget_loss(anchors, patches_per_image, self.text_token_gate_budget)
             linear_mean_penalty = gate_mean_per_image.mean()
         else:
             logger.warning(
                 "Could not split token gate by image for per-camera budget loss; "
-                f"tokens={token_gate.shape[1]}, patches_per_image={patches_per_image}. "
+                f"tokens={anchors.shape[1]}, patches_per_image={patches_per_image}. "
                 "Falling back to global token-gate mean."
             )
             budget_loss = ((gate_mean_per_sample - self.text_token_gate_budget) ** 2).mean()
@@ -664,14 +666,14 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         self._last_token_gate_budget_loss = budget_loss
         self._last_token_gate_linear_mean_penalty = linear_mean_penalty
         self._last_token_gate_regularization_loss = regularization_loss
-        self._debug_last_token_gate = token_gate.detach()
-        self._debug_last_token_gate_mean = token_gate.mean().detach()
+        self._debug_last_token_gate = anchors.detach()
+        self._debug_last_token_gate_mean = anchors.mean().detach()
         self._debug_last_token_gate_budget_loss = budget_loss.detach()
         self._debug_last_token_gate_linear_mean_penalty = linear_mean_penalty.detach()
         self._debug_last_text_pool_weights = text_pool_weights.detach() if text_pool_weights is not None else None
         self._debug_last_text_pool_mask = getattr(self.text_token_gate, "last_text_pool_mask", None)
         self._debug_last_contrastive_scores = getattr(self.text_token_gate, "last_contrastive_scores", None)
-        return gated_tokens, token_gate, regularization_loss
+        return attenuated_patches, anchors, regularization_loss
 
     def _get_language_model_layers(self) -> Optional[nn.ModuleList]:
         model = getattr(self.language_model, "model", self.language_model)
@@ -682,25 +684,25 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             return decoder.layers
         return None
 
-    def _build_layer_gate(self, token_gate: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    def _latent_scale(self, anchors: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
         if (
-            token_gate is None
+            anchors is None
             or self.layer_gate_mode == "none"
             or self.layer_gate_strength <= 0
             or self.layer_gate_mode != "threshold"
         ):
             return None
 
-        return latent_scale(token_gate, self.layer_gate_threshold, self.layer_gate_strength)
+        return latent_scale(anchors, self.layer_gate_threshold, self.layer_gate_strength)
 
-    def _run_language_model_with_layer_gate(
+    def _run_with_latent_attenuation(
         self,
-        token_gate: Optional[torch.Tensor] = None,
+        anchors: Optional[torch.Tensor] = None,
         visual_start_idx: int = 1,
         **language_model_kwargs,
     ):
-        layer_gate = self._build_layer_gate(token_gate)
-        if layer_gate is None:
+        visual_scale = self._latent_scale(anchors)
+        if visual_scale is None:
             return self.language_model(**language_model_kwargs)
 
         layers = self._get_language_model_layers()
@@ -708,13 +710,13 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             logger.warning("Could not find language model decoder layers; skipping layer gate.")
             return self.language_model(**language_model_kwargs)
 
-        visual_token_count = layer_gate.shape[1]
+        visual_token_count = visual_scale.shape[1]
 
         def apply_to_hidden_states(hidden_states: torch.Tensor) -> torch.Tensor:
             visual_end_idx = visual_start_idx + visual_token_count
             if hidden_states.ndim != 3 or hidden_states.shape[1] < visual_end_idx:
                 return hidden_states
-            gate = layer_gate.to(device=hidden_states.device, dtype=hidden_states.dtype)
+            gate = visual_scale.to(device=hidden_states.device, dtype=hidden_states.dtype)
             return torch.cat(
                 [
                     hidden_states[:, :visual_start_idx, :],
@@ -845,7 +847,7 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
 
         # Instantiate Placeholder for Projector Features
         projected_patch_embeddings = None
-        token_gate = None
+        anchors = None
         token_gate_regularization_loss = None
 
         # === Handle Generation with Cache (`input_ids.shape[1] == 1`) =>> requires `past_keys_values` ===
@@ -920,7 +922,7 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
 
             # Apply the gate only to projected visual tokens before proprio is appended.
             if self.use_text_token_gate:
-                projected_patch_embeddings, token_gate, token_gate_regularization_loss = self._apply_text_token_gate(
+                projected_patch_embeddings, anchors, token_gate_regularization_loss = self._apply_diva(
                     projected_patch_embeddings,
                     language_embeddings,
                     language_attention_mask,
@@ -971,8 +973,8 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             multimodal_labels = self._build_multimodal_labels(labels, projected_patch_embeddings)
 
             # Dispatch to language model
-            language_model_output = self._run_language_model_with_layer_gate(
-                token_gate=token_gate,
+            language_model_output = self._run_with_latent_attenuation(
+                anchors=anchors,
                 input_ids=None,
                 attention_mask=multimodal_attention_mask,
                 position_ids=None,
@@ -1151,7 +1153,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         NUM_PATCHES,
         NUM_PROMPT_TOKENS,
         noisy_action_projector,
-        token_gate=None,
+        anchors=None,
     ):
         """Run diffusion-based action prediction"""
         # Clone embedding for reuse in each timestep
@@ -1194,8 +1196,8 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
             )
 
             # Forward pass through language model
-            language_model_output = self._run_language_model_with_layer_gate(
-                token_gate=token_gate,
+            language_model_output = self._run_with_latent_attenuation(
+                anchors=anchors,
                 input_ids=None,
                 attention_mask=multimodal_attention_mask,
                 position_ids=None,
@@ -1235,7 +1237,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         NUM_PATCHES,
         NUM_PROMPT_TOKENS,
         action_head=None,
-        token_gate=None,
+        anchors=None,
     ):
         """Run L1 regression-based continuous action prediction or discrete action tokens prediction."""
         # Zero out action token embeddings
@@ -1248,8 +1250,8 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         )
 
         # Forward pass through language model
-        language_model_output = self._run_language_model_with_layer_gate(
-            token_gate=token_gate,
+        language_model_output = self._run_with_latent_attenuation(
+            anchors=anchors,
             input_ids=None,
             attention_mask=multimodal_attention_mask,
             position_ids=None,
@@ -1404,9 +1406,9 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         projected_patch_embeddings = self._process_vision_features(pixel_values, language_embeddings, use_film)
 
         # Apply the gate only to projected visual tokens before proprio is appended.
-        token_gate = None
+        anchors = None
         if self.use_text_token_gate:
-            projected_patch_embeddings, token_gate, _ = self._apply_text_token_gate(
+            projected_patch_embeddings, anchors, _ = self._apply_diva(
                 projected_patch_embeddings, language_embeddings, language_attention_mask, language_text_pool_mask
             )
 
@@ -1446,7 +1448,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 NUM_PATCHES,
                 NUM_PROMPT_TOKENS,
                 noisy_action_projector,
-                token_gate=token_gate,
+                anchors=anchors,
             )
         else:
             # Run regression or discrete token-based prediction
@@ -1459,7 +1461,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 NUM_PATCHES,
                 NUM_PROMPT_TOKENS,
                 action_head,
-                token_gate=token_gate,
+                anchors=anchors,
             )
 
         # Unnormalize predicted actions

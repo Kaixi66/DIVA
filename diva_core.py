@@ -44,7 +44,7 @@ class DIVA(nn.Module):
         use_text_summary: bool = True,
         use_vision_tokens: bool = True,
         hidden_dim: int = 512,
-        text_pooling_mode: str = "contrastive_alignment_score",
+        text_pooling_mode: str = "grounded",
         text_pool_hidden_dim: int = 128,
         cross_attention_dim: int = 256,
         cross_attention_heads: int = 1,
@@ -57,10 +57,13 @@ class DIVA(nn.Module):
         self_attn_layers: int = 1,
     ):
         super().__init__()
-        if text_pooling_mode not in {"mean", "mlp", "cross_attention", "contrastive_alignment_score"}:
+        # Older OFT checkpoints serialize Grounded Text Pooling under this name.
+        if text_pooling_mode == "contrastive_alignment_score":
+            text_pooling_mode = "grounded"
+        if text_pooling_mode not in {"mean", "mlp", "cross_attention", "grounded"}:
             raise ValueError(
                 "`text_pooling_mode` must be one of "
-                "['mean', 'mlp', 'cross_attention', 'contrastive_alignment_score'], "
+                "['mean', 'mlp', 'cross_attention', 'grounded'], "
                 f"got {text_pooling_mode!r}"
             )
         if gate_mlp_depth <= 0:
@@ -114,7 +117,7 @@ class DIVA(nn.Module):
         self.gate_text_ln = nn.LayerNorm(llm_dim)
         self.last_text_pool_mask = None
         self.last_contrastive_scores = None
-        gate_input_dim = 2 * llm_dim if self.use_text_summary and self.use_vision_tokens else llm_dim
+        anchor_input_dim = 2 * llm_dim if self.use_text_summary and self.use_vision_tokens else llm_dim
         if self.text_pooling_mode == "mlp":
             self.text_pool = nn.Sequential(
                 nn.Linear(llm_dim, text_pool_hidden_dim),
@@ -141,13 +144,13 @@ class DIVA(nn.Module):
             self.text_output = nn.Linear(cross_attention_dim, llm_dim, bias=False)
 
         if self.gazing_mode == "mlp":
-            gate_layers = [nn.Linear(gate_input_dim, hidden_dim), nn.GELU()]
+            gate_layers = [nn.Linear(anchor_input_dim, hidden_dim), nn.GELU()]
             for _ in range(gate_mlp_depth - 1):
                 gate_layers.extend([nn.Linear(hidden_dim, hidden_dim), nn.GELU()])
             gate_layers.append(nn.Linear(hidden_dim, 1))
             self.gate = nn.Sequential(*gate_layers)
         else:
-            self.context_proj = nn.Linear(gate_input_dim, self_attn_dim)
+            self.context_proj = nn.Linear(anchor_input_dim, self_attn_dim)
             self.gazing_blocks = nn.ModuleList(
                 [RelevanceBlock(self_attn_dim, self_attn_heads) for _ in range(self_attn_layers)]
             )
@@ -204,7 +207,7 @@ class DIVA(nn.Module):
 
         text_pool_weights = None
         if not self.use_text_summary:
-            gate_input = self.gate_visual_ln(visual_tokens)
+            anchor_input = self.gate_visual_ln(visual_tokens)
         elif self.text_pooling_mode == "mean":
             # Pool only valid language tokens so padding does not leak into the text summary.
             pooled_text = self._pool_text_embeddings(language_embeddings, text_pool_mask)  # [B, D]
@@ -257,12 +260,12 @@ class DIVA(nn.Module):
             visual_weights = torch.softmax(similarity / self.contrastive_visual_tau, dim=-1)
             local_evidence = torch.sum(visual_weights * similarity, dim=-1)  # [B, T]
             global_baseline = similarity.mean(dim=-1)  # [B, T]
-            contrastive_scores = local_evidence - global_baseline
-            self.last_contrastive_scores = contrastive_scores.detach()
+            grounding_scores = local_evidence - global_baseline
+            self.last_contrastive_scores = grounding_scores.detach()
 
             if text_pool_mask is not None:
-                contrastive_scores = contrastive_scores.masked_fill(~text_pool_mask.bool(), -1e9)
-            text_pool_weights = torch.softmax(contrastive_scores / self.contrastive_text_tau, dim=1)  # [B, T]
+                grounding_scores = grounding_scores.masked_fill(~text_pool_mask.bool(), -1e9)
+            text_pool_weights = torch.softmax(grounding_scores / self.contrastive_text_tau, dim=1)  # [B, T]
             if text_pool_mask is not None:
                 text_pool_weights = text_pool_weights * text_pool_mask.to(dtype=text_pool_weights.dtype)
                 text_pool_weights = text_pool_weights / text_pool_weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
@@ -274,28 +277,28 @@ class DIVA(nn.Module):
             pooled_text = pooled_text.unsqueeze(1).expand(-1, visual_tokens.shape[1], -1)  # [B, N, D]
 
         if self.use_text_summary:
-            gate_text_tokens = self.gate_text_ln(pooled_text)
+            normalized_intent = self.gate_text_ln(pooled_text)
             if self.use_vision_tokens:
-                gate_visual_tokens = self.gate_visual_ln(visual_tokens)
-                gate_input = torch.cat([gate_visual_tokens, gate_text_tokens], dim=-1)  # [B, N, 2D]
+                normalized_patches = self.gate_visual_ln(visual_tokens)
+                anchor_input = torch.cat([normalized_patches, normalized_intent], dim=-1)  # [B, N, 2D]
             else:
-                gate_input = gate_text_tokens  # [B, N, D]
+                anchor_input = normalized_intent  # [B, N, D]
         if self.gazing_mode == "mlp":
-            gate_logits = self.gate(gate_input)  # [B, N, 1]
+            anchor_logits = self.gate(anchor_input)  # [B, N, 1]
         else:
-            gazing_tokens = self.context_proj(gate_input)
-            gazing_tokens = self._apply_gazing_blocks(gazing_tokens, patches_per_image)
-            gazing_tokens = self.gazing_output_ln(gazing_tokens)
-            gate_logits = self.gate_out(gazing_tokens)  # [B, N, 1]
-        token_gate = torch.sigmoid(gate_logits)  # [B, N, 1]
-        gated_visual_tokens = visual_tokens * token_gate
-        return gated_visual_tokens, token_gate, text_pool_weights
+            conditioned_patches = self.context_proj(anchor_input)
+            conditioned_patches = self._estimate_relevance(conditioned_patches, patches_per_image)
+            conditioned_patches = self.gazing_output_ln(conditioned_patches)
+            anchor_logits = self.gate_out(conditioned_patches)  # [B, N, 1]
+        anchors = torch.sigmoid(anchor_logits)  # [B, N, 1]
+        attenuated_patches = visual_tokens * anchors
+        return attenuated_patches, anchors, text_pool_weights
 
-    def _apply_gazing_blocks(self, tokens: torch.Tensor, patches_per_image: Optional[int]) -> torch.Tensor:
+    def _estimate_relevance(self, tokens: torch.Tensor, patches_per_image: Optional[int]) -> torch.Tensor:
         if patches_per_image is None or patches_per_image <= 0 or tokens.shape[1] % patches_per_image != 0:
             if patches_per_image is not None:
                 logger.warning(
-                    "Invalid patches_per_image for self-attention gazing; falling back to full visual sequence. "
+                    "Invalid patches_per_image for relevance estimation; falling back to full visual sequence. "
                     f"tokens={tokens.shape[1]}, patches_per_image={patches_per_image}"
                 )
             for block in self.gazing_blocks:

@@ -71,7 +71,7 @@ Defaults use eight GPUs and eight samples per GPU. Set `GPUS`, `BATCH` and `ACCU
 | Latent attenuation | Below 0.30, multiply by 1 − 0.50 × (1 − anchor) at each layer |
 | Budget | Per-view target 0.40, squared penalty weighted by 0.01 |
 
-The adapter retains the internal configuration names `text_token_gate`, `contrastive_alignment_score` and `layer_gate` for checkpoint compatibility. The model hooks live in [modeling_prismatic.py](prismatic/extern/hf/modeling_prismatic.py). [finetune.py](vla-scripts/finetune.py) adds the budget term to the policy loss.
+Use `--use_diva True --text_pooling grounded --relevance_estimator self_attention` for Grounded Text Pooling and relevance anchoring. The CLI uses `--latent_threshold`, `--latent_strength`, `--relevance_budget` and `--budget_loss_weight`. The OFT adapter retains legacy parameter and configuration keys when reading and writing checkpoints. For continuous actions, the L1 loss is the mean absolute error over batch elements, action steps and action coordinates. Each chunk contributes the sum of absolute errors divided by H × Dₐ. The model hooks live in [modeling_prismatic.py](prismatic/extern/hf/modeling_prismatic.py). [finetune.py](vla-scripts/finetune.py) adds the budget term to the policy loss.
 
 ## Scope and verification
 
