@@ -1,0 +1,10 @@
+oft/
+__pycache__/
+*.py[cod]
+.env
+wandb/
+runs/
+*.pt
+*.safetensors
+/datasets/
+outputs/
