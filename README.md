@@ -13,7 +13,7 @@ DIVA estimates how relevant each visual patch is to the current instruction. The
 
 ## Try the module on CPU
 
-Use Python 3.10+ and PyTorch. No checkpoint, robot or simulator is needed for the tests.
+Use Python 3.10+ and PyTorch. The CPU tests cover text pooling, masking, gradients, attenuation thresholds and per-view budget loss.
 
 ```bash
 git clone https://github.com/Kaixi66/DIVA.git
@@ -46,7 +46,7 @@ python prepare.py
 python -m pip install -e ./oft
 ```
 
-The preparation script checks out the pinned revision in `oft/` and copies in the DIVA files. It stops if the directory already exists. Follow the upstream [environment instructions](https://github.com/moojink/openvla-oft/blob/e4287e94541f459edc4feabc4e181f537cd569a8/SETUP.md) for Flash Attention and the [LIBERO guide](https://github.com/moojink/openvla-oft/blob/e4287e94541f459edc4feabc4e181f537cd569a8/LIBERO.md) for the simulator and modified RLDS datasets. Use the prepared checkout for all training and evaluation. Set up access to `openvla/openvla-7b` or set `VLA_PATH` to a writable local copy. The OFT loader syncs model code into checkpoint folders and uses trusted Python model code. Use only trusted checkpoints and keep a separate original copy.
+The preparation script checks out the pinned revision in `oft/` and copies in the DIVA files. It stops if the directory already exists. Follow the upstream [environment instructions](https://github.com/moojink/openvla-oft/blob/e4287e94541f459edc4feabc4e181f537cd569a8/SETUP.md) for Flash Attention and the [LIBERO guide](https://github.com/moojink/openvla-oft/blob/e4287e94541f459edc4feabc4e181f537cd569a8/LIBERO.md) for the simulator and modified RLDS datasets. Use the prepared checkout for all training and evaluation. Set up access to `openvla/openvla-7b` or set `VLA_PATH` to a writable local copy. Use a working copy of a trusted checkpoint because the OFT loader updates and executes model code in that directory.
 
 ```bash
 export DATA_ROOT=/absolute/path/to/modified_libero_rlds
@@ -73,10 +73,6 @@ Defaults use eight GPUs and eight samples per GPU. Set `GPUS`, `BATCH` and `ACCU
 
 Use `--use_diva True --text_pooling grounded --relevance_estimator self_attention` for Grounded Text Pooling and relevance anchoring. The CLI uses `--latent_threshold`, `--latent_strength`, `--relevance_budget` and `--budget_loss_weight`. The OFT adapter retains legacy parameter and configuration keys when reading and writing checkpoints. For continuous actions, the L1 loss is the mean absolute error over batch elements, action steps and action coordinates. Each chunk contributes the sum of absolute errors divided by H × Dₐ. The model hooks live in [modeling_prismatic.py](prismatic/extern/hf/modeling_prismatic.py). [finetune.py](vla-scripts/finetune.py) adds the budget term to the policy loss.
 
-## Scope and verification
-
-This release includes the PyTorch module and LIBERO training and evaluation integration. Checkpoints, datasets, LIBERO-Plus and physical robot deployment are outside this release. CPU tests cover pooling, masking, gradients, thresholding and per-view regularization. Full GPU training and benchmark evaluation have not been rerun on this refactor.
-
 ## Citation
 
 ```bibtex
@@ -90,4 +86,4 @@ This release includes the PyTorch module and LIBERO training and evaluation inte
 
 ## Acknowledgments
 
-Based on [OpenVLA-OFT](https://github.com/moojink/openvla-oft) and [OpenVLA](https://github.com/openvla/openvla). The upstream MIT notice is retained in [LICENSE](LICENSE). Model weights and datasets are distributed separately by their respective maintainers.
+Based on [OpenVLA-OFT](https://github.com/moojink/openvla-oft) and [OpenVLA](https://github.com/openvla/openvla). The upstream MIT notice is retained in [LICENSE](LICENSE).
